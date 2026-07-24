@@ -124,13 +124,19 @@ fios_file_t* fios_file_send(fios_serial_t* s, const char* inpath);
  * returns true if the file is still being received/sent, false if operation completed or failed
  */
 FIOS_API
-fios_file_status_t fios_file_idle(fios_file_t* f, float* progress);
+fios_file_status_t fios_file_idle(const fios_file_t* f, float* progress);
 
 /*! get the current progress of an active serial file transfer
  * returns a value between 0.0 and 1.0
  */
 FIOS_API
-float fios_file_get_progress(fios_file_t* f);
+float fios_file_get_progress(const fios_file_t* f);
+
+/*! get the size of the file being transferred
+ * can return 0 if the size is not yet known
+ */
+FIOS_API
+unsigned int fios_file_get_size(const fios_file_t* f);
 
 /*! close the file operation
  * must still be called even if @fios_file_idle returns false

@@ -505,7 +505,7 @@ error_free:
     return NULL;
 }
 
-fios_file_status_t fios_file_idle(fios_file_t* const f, float* const progress)
+fios_file_status_t fios_file_idle(const fios_file_t* const f, float* const progress)
 {
     assert_return(f != NULL, fios_file_status_error);
 
@@ -515,11 +515,16 @@ fios_file_status_t fios_file_idle(fios_file_t* const f, float* const progress)
     return f->status;
 }
 
-float fios_file_get_progress(fios_file_t* const f)
+float fios_file_get_progress(const fios_file_t* const f)
 {
     assert_return(f != NULL, 0.f);
 
     return f->size != 0 ? (double)f->current / f->size : 0.f;
+}
+
+unsigned int fios_file_get_size(const fios_file_t* const f)
+{
+    return f->size;
 }
 
 void fios_file_close(fios_file_t* const f)
