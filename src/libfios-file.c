@@ -283,7 +283,9 @@ static void* _fios_send_thread(void* const arg)
 
         DEBUG_PRINT("waiting for ok signal for %d | 0x%x bytes\n", r, r);
         test = fios_serial_read_cmd(s, cmd);
-        assert_return(test, _fios_thread_error(f));
+
+        if (! test)
+            return _fios_thread_error(f);
 
         f->current += r;
     }
