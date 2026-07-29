@@ -260,11 +260,10 @@ static void* _fios_send_thread(void* const arg)
     test = fios_serial_write_cmd(s, cmd);
     assert_return(test, _fios_thread_error(f));
 
-    for (bool first = true; f->cookie != NULL;)
+    for (int warmup = -100; f->cookie != NULL;)
     {
         // read the first time with a small buffer, to make sure we have a connection going
-        const unsigned int bufsize = first ? 0x7f : sizeof(buf);
-        first = false;
+        const unsigned int bufsize = ++warmup < 0 ? 0x7f : sizeof(buf);
 
         const unsigned int r = f->funcs.read(buf, 1, bufsize, f->cookie);
 
