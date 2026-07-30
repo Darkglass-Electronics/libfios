@@ -399,7 +399,7 @@ static bool _fios_read(fios_serial_t* const s, uint8_t* const buffer, const uint
     {
         if (s->fd < 0)
         {
-            DEBUG_PRINT("_fios_write write cancelled");
+            DEBUG_PRINT("_fios_read read cancelled");
             return false;
         }
 
