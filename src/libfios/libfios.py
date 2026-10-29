@@ -13,6 +13,7 @@ from ctypes import (
     c_char_p,
     c_float,
     c_int,
+    c_uint,
     pointer,
 )
 
@@ -121,6 +122,14 @@ libfios.fios_file_get_progress.restype  = c_float
 
 def fios_file_get_progress(f):
     return libfios.fios_file_get_progress(f)
+
+# get the size of the file being transferred
+# can return 0 if the size is not yet known
+libfios.fios_file_get_size.argtypes = (POINTER(fios_file_t),)
+libfios.fios_file_get_size.restype  = c_uint
+
+def fios_file_get_size(f):
+    return libfios.fios_file_get_size(f)
 
 # close the file operation
 # must still be called even if `fios_file_idle` returns false

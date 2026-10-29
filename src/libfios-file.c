@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: ISC
 
 #include "libfios-serial.h"
+#include "libfios-stream.h"
 #include "utils.h"
 
 #include <errno.h>
@@ -25,7 +26,8 @@
 
 typedef struct _fios_file_t {
     fios_serial_t* serial;
-    FILE* file;
+    libfios_stream_functions funcs;
+    void* cookie;
     const char* error;
    #if defined(__APPLE__)
     mach_port_t task;
@@ -77,7 +79,7 @@ static void* _fios_receive_thread(void* const arg)
     fios_file_t* const f = arg;
     fios_serial_t* const s = f->serial;
 
-    char buf[MAX_PAYLOAD_SIZE];
+    char buf[MAX_PAYLOAD_SIZE_RECV];
     char cmd[CMD_SIZE];
     bool test;
 
@@ -93,7 +95,7 @@ static void* _fios_receive_thread(void* const arg)
 
     if (! fios_serial_read_cmd(s, cmd))
     {
-        if (f->file == NULL)
+        if (f->cookie == NULL)
         {
             fprintf(stderr, "output file was closed while opening serial port!\n");
             return _fios_thread_close();
@@ -117,7 +119,7 @@ static void* _fios_receive_thread(void* const arg)
 
         if (! fios_serial_read_cmd(s, cmd))
         {
-            if (f->file == NULL)
+            if (f->cookie == NULL)
             {
                 fprintf(stderr, "output file was closed while reopening serial port!\n");
                 return _fios_thread_close();
@@ -155,7 +157,8 @@ static void* _fios_receive_thread(void* const arg)
 
     f->size = size;
 
-    while (f->file != NULL && f->status != fios_file_status_error && f->current != size)
+    bool quitReceived = false;
+    while (f->cookie != NULL && f->status != fios_file_status_error && f->current != size)
     {
         DEBUG_PRINT("waiting for command\n");
 
@@ -163,7 +166,10 @@ static void* _fios_receive_thread(void* const arg)
         assert_return(test, _fios_thread_error(f));
 
         if (cmd[0] == 'q' && cmd[1] == 0)
+        {
+            quitReceived = true;
             break;
+        }
 
         if (cmd[0] != 'w' || cmd[1] != ' ')
         {
@@ -187,11 +193,11 @@ static void* _fios_receive_thread(void* const arg)
         assert_return(test, _fios_thread_error(f));
 
         // write received buffer to file
-        for (int w = 0, total = 0; total < size; total += w)
+        for (unsigned int w = 0, total = 0; total < size; total += w)
         {
-            w = fwrite(buf + total, 1, size - total, f->file);
+            w = f->funcs.write(buf + total, 1, size - total, f->cookie);
 
-            if (w < 0)
+            if (w == 0)
             {
                 f->error = "failed to write to output file";
                 f->status = fios_file_status_error;
@@ -203,8 +209,23 @@ static void* _fios_receive_thread(void* const arg)
         f->current += size;
     }
 
-    if (f->file != NULL && f->status != fios_file_status_error && f->current == size)
+    if (f->cookie != NULL && f->status != fios_file_status_error && f->current == size)
+    {
         f->status = fios_file_status_completed;
+
+        if (! quitReceived)
+        {
+            test = fios_serial_read_cmd(s, cmd);
+            assert_return(test, _fios_thread_error(f));
+
+            if (cmd[0] != 'q' || cmd[1] != 0)
+            {
+                f->error = "unexpected data received (invalid quit command)";
+                f->status = fios_file_status_error;
+                fprintf(stderr, "error invalid quit command %02x:'%c' %02x:'%c'\n", cmd[0], cmd[0], cmd[1], cmd[1]);
+            }
+        }
+    }
 
     DEBUG_PRINT("_fios_receive_thread done\n");
     return _fios_thread_close();
@@ -219,7 +240,7 @@ static void* _fios_send_thread(void* const arg)
     fios_file_t* const f = arg;
     fios_serial_t* const s = f->serial;
 
-    char buf[MAX_PAYLOAD_SIZE];
+    char buf[MAX_PAYLOAD_SIZE_SEND];
     char cmd[CMD_SIZE];
     bool test;
 
@@ -239,13 +260,16 @@ static void* _fios_send_thread(void* const arg)
     test = fios_serial_write_cmd(s, cmd);
     assert_return(test, _fios_thread_error(f));
 
-    while (f->file != NULL)
+    for (int warmup = -100; f->cookie != NULL;)
     {
-        const int r = fread(buf, 1, MAX_PAYLOAD_SIZE, f->file);
+        // read the first time with a small buffer, to make sure we have a connection going
+        const unsigned int bufsize = ++warmup < 0 ? 0x7f : sizeof(buf);
+
+        const unsigned int r = f->funcs.read(buf, 1, bufsize, f->cookie);
 
         DEBUG_PRINT("main file read return %d | 0x%x bytes\n", r, r);
 
-        if (r <= 0)
+        if (r == 0)
             break;
 
         DEBUG_PRINT("writing command for %d | 0x%x bytes\n", r, r);
@@ -262,7 +286,9 @@ static void* _fios_send_thread(void* const arg)
 
         DEBUG_PRINT("waiting for ok signal for %d | 0x%x bytes\n", r, r);
         test = fios_serial_read_cmd(s, cmd);
-        assert_return(test, _fios_thread_error(f));
+
+        if (! test)
+            return _fios_thread_error(f);
 
         f->current += r;
     }
@@ -279,7 +305,7 @@ static void* _fios_send_thread(void* const arg)
 
 static bool _fios_thread_sem_wait(fios_file_t* const f)
 {
-    FILE* const file = f->file;
+    void* const cookie = f->cookie;
 
    #if defined(__APPLE__)
     struct mach_timespec timeout = { 0 };
@@ -301,8 +327,8 @@ static bool _fios_thread_sem_wait(fios_file_t* const f)
 
     f->error = "serial port thread failed to start";
     f->status = fios_file_status_error;
-    f->file = NULL;
-    fclose(file);
+    f->cookie = NULL;
+    f->funcs.close(cookie);
     return false;
 }
 
@@ -336,7 +362,10 @@ fios_file_t* fios_file_receive(fios_serial_t* const s, const char* const outpath
     fseek(file, 0, SEEK_SET);
 
     f->serial = s;
-    f->file = file;
+    f->cookie = file;
+    f->funcs.read = NULL;
+    f->funcs.write = (libfios_stream_write*)fwrite;
+    f->funcs.close = (libfios_stream_close*)fclose;
     f->error = NULL;
     f->current = f->size = 0;
     f->status = fios_file_status_in_progress;
@@ -382,14 +411,6 @@ error_free:
 
 fios_file_t* fios_file_send(fios_serial_t* const s, const char* const inpath)
 {
-    fios_file_t* const f = calloc(1, sizeof(fios_file_t));
-
-    if (f == NULL)
-    {
-        fprintf(stderr, "fios: out of memory\n");
-        return NULL;
-    }
-
     FILE* file;
    #ifdef _WIN32
     WCHAR linpath[MAX_PATH];
@@ -404,7 +425,7 @@ fios_file_t* fios_file_send(fios_serial_t* const s, const char* const inpath)
     if (file == NULL)
     {
         fprintf(stderr, "fios: failed to open file '%s' for reading, error %d: %s\n", inpath, errno, strerror(errno));
-        goto error_free;
+        return NULL;
     }
 
     fseek(file, 0, SEEK_END);
@@ -418,8 +439,34 @@ fios_file_t* fios_file_send(fios_serial_t* const s, const char* const inpath)
 
     fseek(file, 0, SEEK_SET);
 
+    const libfios_stream_functions funcs = {
+        .read = (libfios_stream_read*)fread,
+        .write = NULL,
+        .close = (libfios_stream_close*)fclose,
+    };
+    return fios_file_send_stream(s, size, funcs, file);
+
+error_close:
+    fclose(file);
+    return NULL;
+}
+
+fios_file_t* fios_file_send_stream(fios_serial_t* const s,
+                                   const long size,
+                                   const libfios_stream_functions funcs,
+                                   void* const cookie)
+{
+    fios_file_t* const f = calloc(1, sizeof(fios_file_t));
+
+    if (f == NULL)
+    {
+        fprintf(stderr, "fios: out of memory\n");
+        return NULL;
+    }
+
     f->serial = s;
-    f->file = file;
+    f->funcs = funcs;
+    f->cookie = cookie;
     f->error = NULL;
     f->current = 0;
     f->size = size > 0 ? size : 0;
@@ -456,14 +503,14 @@ fios_file_t* fios_file_send(fios_serial_t* const s, const char* const inpath)
     return f;
 
 error_close:
-    fclose(file);
+    funcs.close(cookie);
 
 error_free:
     free(f);
     return NULL;
 }
 
-fios_file_status_t fios_file_idle(fios_file_t* const f, float* const progress)
+fios_file_status_t fios_file_idle(const fios_file_t* const f, float* const progress)
 {
     assert_return(f != NULL, fios_file_status_error);
 
@@ -473,23 +520,28 @@ fios_file_status_t fios_file_idle(fios_file_t* const f, float* const progress)
     return f->status;
 }
 
-float fios_file_get_progress(fios_file_t* const f)
+float fios_file_get_progress(const fios_file_t* const f)
 {
     assert_return(f != NULL, 0.f);
 
     return f->size != 0 ? (double)f->current / f->size : 0.f;
 }
 
+unsigned int fios_file_get_size(const fios_file_t* const f)
+{
+    return f->size;
+}
+
 void fios_file_close(fios_file_t* const f)
 {
     assert_return(f != NULL,);
 
-    FILE* const file = f->file;
+    void* const cookie = f->cookie;
 
-    if (file != NULL)
+    if (cookie != NULL)
     {
-        f->file = NULL;
-        fclose(file);
+        f->cookie = NULL;
+        f->funcs.close(cookie);
     }
 
     fios_serial_cancel(f->serial);
