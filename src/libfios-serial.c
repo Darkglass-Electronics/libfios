@@ -13,6 +13,7 @@
 #else
 #include <errno.h>
 #include <fcntl.h>
+#include <poll.h>
 #include <termios.h>
 #include <unistd.h>
 #include <sys/ioctl.h>
@@ -25,6 +26,9 @@ typedef struct {
 
 #define DEBUG_PRINT(...)
 // #define DEBUG_PRINT(...) printf(__VA_ARGS__)
+
+#define IDLE_TIMEOUT_MS 10
+#define IDLE_TIMEOUT_US (IDLE_TIMEOUT_MS * 1000)
 
 #ifdef _WIN32
 
@@ -256,7 +260,8 @@ fios_serial_t* fios_serial_open(const char* const devpath)
     s->devpath = _strdup(devpath);
     s->h = h;
 #else
-    const int fd = open(devpath, O_RDWR | O_NONBLOCK | O_NOCTTY);
+    const int fd = open(devpath, O_RDWR | O_NOCTTY | O_SYNC);
+    struct termios options = { 0 };
 
     if (fd < 0)
     {
@@ -264,10 +269,12 @@ fios_serial_t* fios_serial_open(const char* const devpath)
         goto error_free;
     }
 
-    struct termios options = { 0 };
     tcgetattr(fd, &options);
+    cfmakeraw(&options);
 
     options.c_cflag &= ~CSIZE;
+    options.c_cflag |= CLOCAL;
+    options.c_cflag |= CREAD;
     options.c_cflag |= CS8;
 
     fprintf(stderr,
@@ -297,7 +304,7 @@ fios_serial_t* fios_serial_open(const char* const devpath)
 
     // no timeout
     options.c_cc[VTIME] = 0;
-    options.c_cc[VMIN] = 1;
+    options.c_cc[VMIN] = 0;
 
     // set speed
     if (cfsetspeed(&options, B115200) != 0)
@@ -306,26 +313,18 @@ fios_serial_t* fios_serial_open(const char* const devpath)
         goto error_close;
     }
 
+    // flush previous contents
     if (tcsetattr(fd, TCSANOW, &options) != 0)
     {
         fprintf(stderr, "fios: failed to set serial port attributes, error %d: %s\n", errno, strerror(errno));
         goto error_close;
     }
 
-    if (tcflush(fd, TCIFLUSH) != 0)
+    if (tcflush(fd, TCIOFLUSH) != 0)
     {
-        fprintf(stderr, "fios: failed to flush serial port input, error %d: %s\n", errno, strerror(errno));
+        fprintf(stderr, "fios: failed to flush serial port input/ouput, error %d: %s\n", errno, strerror(errno));
         goto error_close;
     }
-
-    if (tcflush(fd, TCOFLUSH) != 0)
-    {
-        fprintf(stderr, "fios: failed to flush serial port output, error %d: %s\n", errno, strerror(errno));
-        goto error_close;
-    }
-
-    const int flags = fcntl(fd, F_GETFL);
-    fcntl(fd, F_SETFL, flags & ~O_NONBLOCK);
 
     s->devpath = strdup(devpath);
     s->fd = fd;
@@ -360,8 +359,11 @@ void fios_serial_cancel(fios_serial_t* const s)
     const int fd = s->fd;
     if (fd >= 0)
     {
+        char cmdbuf[CMD_SIZE] = { ' ' };
+        cmdbuf[0] = 'q';
+        cmdbuf[CMD_SIZE - 1] = '\0';
         s->fd = -1;
-        ioctl(fd, TIOCSTI, "q");
+        ioctl(fd, TIOCSTI, cmdbuf);
         close(fd);
     }
    #endif
@@ -403,8 +405,43 @@ static bool _fios_read(fios_serial_t* const s, uint8_t* const buffer, const uint
             return false;
         }
 
-        const int r2 = read(s->fd, buffer + r, size - r);
-        DEBUG_PRINT("_fios_read got %d | %x bytes, total %d | %x bytes, size %u\n", r2, r2, r + r2, r + r2, size);
+        struct pollfd pfd = {
+            .fd = s->fd,
+            .events = POLLIN,
+            .revents = 0
+        };
+        int r2 = poll(&pfd, 1, IDLE_TIMEOUT_MS);
+
+        if (r2 < 0)
+        {
+            if (errno == EINTR || errno == EAGAIN)
+                continue;
+
+            perror("_fios_read poll < 0");
+            return false;
+        }
+
+        if (r2 == 0)
+            continue;
+
+        if ((pfd.revents & POLLERR) != 0)
+        {
+            fprintf(stderr, "_fios_read poll error\n");
+            return false;
+        }
+        if ((pfd.revents & POLLHUP) != 0)
+        {
+            fprintf(stderr, "_fios_read poll hangup\n");
+            return false;
+        }
+        if ((pfd.revents & POLLNVAL) != 0)
+        {
+            fprintf(stderr, "_fios_read poll invalid\n");
+            return false;
+        }
+
+        r2 = read(s->fd, buffer + r, size - r);
+        DEBUG_PRINT("_fios_read got %d (0x%x bytes), total %d (0x%x bytes), size %u\n", r2, r2, r + r2, r + r2, size);
 
         if (r2 == 0)
         {
@@ -414,9 +451,9 @@ static bool _fios_read(fios_serial_t* const s, uint8_t* const buffer, const uint
 
         if (r2 < 0)
         {
-            if (errno == EAGAIN)
+            if (errno == EINTR || errno == EAGAIN)
             {
-                usleep(10000);
+                usleep(IDLE_TIMEOUT_US);
                 continue;
             }
 
@@ -459,14 +496,49 @@ static bool _fios_write(fios_serial_t* const s, const uint8_t* const buffer, con
             return false;
         }
 
-        const int w2 = write(s->fd, buffer + w, size - w);
-        DEBUG_PRINT("_fios_write got %d | %x bytes, total %d | %x bytes, size %u\n", w2, w2, w + w2, w + w2, size);
+        struct pollfd pfd = {
+            .fd = s->fd,
+            .events = POLLOUT,
+            .revents = 0
+        };
+        int w2 = poll(&pfd, 1, IDLE_TIMEOUT_MS);
 
         if (w2 < 0)
         {
-            if (errno == EAGAIN)
+            if (errno == EINTR || errno == EAGAIN)
+                continue;
+
+            perror("_fios_write poll < 0");
+            return false;
+        }
+
+        if (w2 == 0)
+            continue;
+
+        if ((pfd.revents & POLLERR) != 0)
+        {
+            fprintf(stderr, "_fios_write poll error\n");
+            return false;
+        }
+        if ((pfd.revents & POLLHUP) != 0)
+        {
+            fprintf(stderr, "_fios_write poll hangup\n");
+            return false;
+        }
+        if ((pfd.revents & POLLNVAL) != 0)
+        {
+            fprintf(stderr, "_fios_write poll invalid\n");
+            return false;
+        }
+
+        w2 = write(s->fd, buffer + w, size - w);
+        DEBUG_PRINT("_fios_write got %d (0x%x bytes), total %d (0x%x bytes), size %u\n", w2, w2, w + w2, w + w2, size);
+
+        if (w2 < 0)
+        {
+            if (errno == EINTR || errno == EAGAIN)
             {
-                usleep(10000);
+                usleep(IDLE_TIMEOUT_US);
                 continue;
             }
 
@@ -491,7 +563,7 @@ bool fios_serial_read_cmd(fios_serial_t* const s, char cmd[CMD_SIZE])
 
 bool fios_serial_read_payload(fios_serial_t* s, void* payload, size_t size)
 {
-    return _fios_read(s, payload, size);
+    return _fios_read(s, (uint8_t*)payload, size);
 }
 
 bool fios_serial_write_cmd(fios_serial_t* const s, const char* const cmd)
@@ -505,5 +577,5 @@ bool fios_serial_write_cmd(fios_serial_t* const s, const char* const cmd)
 
 bool fios_serial_write_payload(fios_serial_t* const s, const void* const payload, const size_t size)
 {
-    return _fios_write(s, payload, size);
+    return _fios_write(s, (const uint8_t*)payload, size);
 }
