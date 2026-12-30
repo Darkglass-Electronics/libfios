@@ -117,7 +117,7 @@ fios_file_t* fios_file_receive(fios_serial_t* s, const char* outpath);
  * use @fios_file_idle to query current progress and @fios_file_close when done
  */
 FIOS_API
-fios_file_t* fios_file_send(fios_serial_t* s, const char* inpath);
+fios_file_t* fios_file_send(fios_serial_t* s, const char* inpath, unsigned int buffer_size);
 
 /*! check status of an active serial file transfer
  * when passing a valid @a progress pointer it will indicate current progress between 0.0 and 1.0

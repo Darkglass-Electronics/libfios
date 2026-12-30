@@ -21,7 +21,11 @@ typedef struct _libfios_stream_functions {
     libfios_stream_close* close;
 } libfios_stream_functions;
 
-fios_file_t* fios_file_send_stream(fios_serial_t* s, long size, libfios_stream_functions funcs, void* cookie);
+fios_file_t* fios_file_send_stream(fios_serial_t* s,
+                                   long size,
+                                   unsigned int buffer_size,
+                                   libfios_stream_functions funcs,
+                                   void* cookie);
 
 #ifdef __cplusplus
 }

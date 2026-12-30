@@ -101,8 +101,8 @@ def fios_file_receive(s, outpath):
 libfios.fios_file_send.argtypes = (POINTER(fios_serial_t), c_char_p,)
 libfios.fios_file_send.restype  = POINTER(fios_file_t)
 
-def fios_file_send(s, inpath):
-    return libfios.fios_file_send(s, inpath.encode("utf-8"))
+def fios_file_send(s, inpath, buffer_size = 0):
+    return libfios.fios_file_send(s, inpath.encode("utf-8"), buffer_size)
 
 # check status of an active serial file transfer
 # NOTE in python this returns (status, progress) where:

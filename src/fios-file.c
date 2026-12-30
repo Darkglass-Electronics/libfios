@@ -52,7 +52,7 @@ int main(int argc, char* argv[])
     if (s == NULL)
         return 1;
 
-    fios_file_t* const f = sending ? fios_file_send(s, argv[3])
+    fios_file_t* const f = sending ? fios_file_send(s, argv[3], MAX_PAYLOAD_SIZE_SEND)
                                    : fios_file_receive(s, argv[3]);
 
     if (f == NULL)

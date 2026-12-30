@@ -41,6 +41,7 @@ typedef struct _fios_file_t {
     pthread_t thread;
    #endif
     long current, size;
+    unsigned int buffer_size;
     fios_file_status_t status;
 } fios_file_t;
 
@@ -76,7 +77,7 @@ static unsigned __stdcall _fios_receive_thread(void* const arg)
 static void* _fios_receive_thread(void* const arg)
 #endif
 {
-    fios_file_t* const f = arg;
+    fios_file_t* const f = (fios_file_t*)arg;
     fios_serial_t* const s = f->serial;
 
     char buf[MAX_PAYLOAD_SIZE_RECV];
@@ -165,7 +166,7 @@ static void* _fios_receive_thread(void* const arg)
         test = fios_serial_read_cmd(s, cmd);
         assert_return(test, _fios_thread_error(f));
 
-        if (cmd[0] == 'q' && cmd[1] == 0)
+        if (cmd[0] == 'q' && (cmd[1] == 0 || cmd[1] == ' '))
         {
             quitReceived = true;
             break;
@@ -218,7 +219,7 @@ static void* _fios_receive_thread(void* const arg)
             test = fios_serial_read_cmd(s, cmd);
             assert_return(test, _fios_thread_error(f));
 
-            if (cmd[0] != 'q' || cmd[1] != 0)
+            if (cmd[0] != 'q' || (cmd[1] != 0 && cmd[1] != ' '))
             {
                 f->error = "unexpected data received (invalid quit command)";
                 f->status = fios_file_status_error;
@@ -237,7 +238,7 @@ static unsigned __stdcall _fios_send_thread(void* const arg)
 static void* _fios_send_thread(void* const arg)
 #endif
 {
-    fios_file_t* const f = arg;
+    fios_file_t* const f = (fios_file_t*)arg;
     fios_serial_t* const s = f->serial;
 
     char buf[MAX_PAYLOAD_SIZE_SEND];
@@ -260,12 +261,9 @@ static void* _fios_send_thread(void* const arg)
     test = fios_serial_write_cmd(s, cmd);
     assert_return(test, _fios_thread_error(f));
 
-    for (int warmup = -100; f->cookie != NULL;)
+    while (f->cookie != NULL)
     {
-        // read the first time with a small buffer, to make sure we have a connection going
-        const unsigned int bufsize = ++warmup < 0 ? 0x7f : sizeof(buf);
-
-        const unsigned int r = f->funcs.read(buf, 1, bufsize, f->cookie);
+        const unsigned int r = f->funcs.read(buf, 1, f->buffer_size, f->cookie);
 
         DEBUG_PRINT("main file read return %d | 0x%x bytes\n", r, r);
 
@@ -334,7 +332,7 @@ static bool _fios_thread_sem_wait(fios_file_t* const f)
 
 fios_file_t* fios_file_receive(fios_serial_t* const s, const char* const outpath)
 {
-    fios_file_t* const f = calloc(1, sizeof(fios_file_t));
+    fios_file_t* const f = (fios_file_t*)calloc(1, sizeof(fios_file_t));
 
     if (f == NULL)
     {
@@ -368,6 +366,7 @@ fios_file_t* fios_file_receive(fios_serial_t* const s, const char* const outpath
     f->funcs.close = (libfios_stream_close*)fclose;
     f->error = NULL;
     f->current = f->size = 0;
+    f->buffer_size = MAX_PAYLOAD_SIZE_RECV;
     f->status = fios_file_status_in_progress;
 
    #if defined(__APPLE__)
@@ -409,7 +408,7 @@ error_free:
     return NULL;
 }
 
-fios_file_t* fios_file_send(fios_serial_t* const s, const char* const inpath)
+fios_file_t* fios_file_send(fios_serial_t* const s, const char* const inpath, unsigned int buffer_size)
 {
     FILE* file;
    #ifdef _WIN32
@@ -439,12 +438,14 @@ fios_file_t* fios_file_send(fios_serial_t* const s, const char* const inpath)
 
     fseek(file, 0, SEEK_SET);
 
-    const libfios_stream_functions funcs = {
-        .read = (libfios_stream_read*)fread,
-        .write = NULL,
-        .close = (libfios_stream_close*)fclose,
-    };
-    return fios_file_send_stream(s, size, funcs, file);
+    {
+        const libfios_stream_functions funcs = {
+            .read = (libfios_stream_read*)fread,
+            .write = NULL,
+            .close = (libfios_stream_close*)fclose,
+        };
+        return fios_file_send_stream(s, size, buffer_size, funcs, file);
+    }
 
 error_close:
     fclose(file);
@@ -453,10 +454,11 @@ error_close:
 
 fios_file_t* fios_file_send_stream(fios_serial_t* const s,
                                    const long size,
+                                   const unsigned int buffer_size,
                                    const libfios_stream_functions funcs,
                                    void* const cookie)
 {
-    fios_file_t* const f = calloc(1, sizeof(fios_file_t));
+    fios_file_t* const f = (fios_file_t*)calloc(1, sizeof(fios_file_t));
 
     if (f == NULL)
     {
@@ -470,6 +472,9 @@ fios_file_t* fios_file_send_stream(fios_serial_t* const s,
     f->error = NULL;
     f->current = 0;
     f->size = size > 0 ? size : 0;
+    f->buffer_size = buffer_size > 0 && buffer_size < MAX_PAYLOAD_SIZE_RECV
+                   ? buffer_size
+                   : MAX_PAYLOAD_SIZE_SEND;
     f->status = fios_file_status_in_progress;
 
    #if defined(__APPLE__)
